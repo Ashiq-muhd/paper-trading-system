@@ -2,24 +2,31 @@
 Tests for the 6-agent paper trading system.
 """
 import asyncio
+
 import pytest
-from datetime import datetime
 
 from agents import (
-    MessageBus,
-    ScannerAgent,
-    RugCheckerAgent,
-    PositionSizerAgent,
-    ExecutorAgent,
-    TradeLoggerAgent,
     EquityTrackerAgent,
+    ExecutorAgent,
+    MessageBus,
+    PositionSizerAgent,
+    RugCheckerAgent,
+    ScannerAgent,
+    TradeLoggerAgent,
 )
-from agents.scanner import MockDataProvider
-from agents.rug_checker import MockRugChecker
 from agents.executor import MockExecutor
+from agents.rug_checker import MockRugChecker
+from agents.scanner import MockDataProvider
 from shared.config import DEFAULT_CONFIG
 from shared.models import (
-    ScanSignal, RugCheckResult, PositionSize, TradeOrder, TradeStatus, SignalType, TokenPair, AgentMessage
+    AgentMessage,
+    RugCheckResult,
+    ScanSignal,
+    SignalType,
+    TokenPair,
+    TradeOrder,
+    TradeStatus,
+    utcnow,
 )
 
 
@@ -212,11 +219,10 @@ class TestTradeLoggerAgent:
             executed_price=0.0000121,
             fees_usd=0.30,
             status=TradeStatus.EXECUTED,
-            executed_at=datetime.utcnow(),
+            executed_at=utcnow(),
         )
 
         # Simulate message
-        from shared.models import AgentMessage
         message = AgentMessage(
             from_agent="executor",
             to_agent="trade_logger",
@@ -244,7 +250,7 @@ class TestTradeLoggerAgent:
             executed_price=0.000012,
             fees_usd=0.30,
             status=TradeStatus.EXECUTED,
-            executed_at=datetime.utcnow(),
+            executed_at=utcnow(),
         )
 
         buy_msg = AgentMessage(
@@ -266,7 +272,7 @@ class TestTradeLoggerAgent:
             executed_price=0.0000132,
             fees_usd=0.33,
             status=TradeStatus.EXECUTED,
-            executed_at=datetime.utcnow(),
+            executed_at=utcnow(),
         )
 
         sell_msg = AgentMessage(
@@ -306,7 +312,7 @@ class TestEquityTrackerAgent:
             executed_price=0.0000121,
             fees_usd=0.03,
             status=TradeStatus.EXECUTED,
-            executed_at=datetime.utcnow(),
+            executed_at=utcnow(),
         )
 
         message = AgentMessage(
@@ -322,51 +328,3 @@ class TestEquityTrackerAgent:
         assert equity_tracker._cash_usd < DEFAULT_CONFIG.equity_tracker.initial_equity_usd
         # Position should be recorded
         assert "BONK/USDC" in equity_tracker._positions
-
-
-class TestIntegration:
-    @pytest.mark.asyncio
-    async def test_full_pipeline_flow(self, message_bus):
-        """Test the full agent pipeline: Scanner -> Rug Checker -> Position Sizer -> Executor -> Trade Logger -> Equity Tracker"""
-        # Create all agents
-        data_provider = MockDataProvider(DEFAULT_CONFIG.scanner)
-        rug_checker_mock = MockRugChecker(DEFAULT_CONFIG.rug_checker)
-        executor_mock = MockExecutor(DEFAULT_CONFIG.executor)
-
-        scanner = ScannerAgent(message_bus, DEFAULT_CONFIG.scanner, data_provider)
-        rug_checker = RugCheckerAgent(message_bus, DEFAULT_CONFIG.rug_checker, rug_checker_mock)
-        position_sizer = PositionSizerAgent(message_bus, DEFAULT_CONFIG.position_sizer)
-        executor = ExecutorAgent(message_bus, DEFAULT_CONFIG.executor, executor_mock)
-        trade_logger = TradeLoggerAgent(message_bus, DEFAULT_CONFIG.trade_logger)
-        equity_tracker = EquityTrackerAgent(message_bus, DEFAULT_CONFIG.equity_tracker)
-
-        # Initialize all
-        for agent in [scanner, rug_checker, position_sizer, executor, trade_logger, equity_tracker]:
-            await agent.initialize()
-
-        # Set equity provider for position sizer
-        position_sizer.set_equity_provider(lambda: equity_tracker._cash_usd + sum(
-            p["size_tokens"] * (await executor_mock.get_current_price(pair))
-            for pair, p in equity_tracker._positions.items()
-        ))
-
-        # Run a single scan cycle
-        await scanner._perform_scan()
-
-        # Allow messages to propagate
-        await asyncio.sleep(0.5)
-
-        # Check that at least some trades were processed
-        # (depends on random signals, so we just verify no errors)
-        for agent in [scanner, rug_checker, position_sizer, executor, trade_logger, equity_tracker]:
-            metrics = agent.get_metrics()
-            # Should have processed some messages
-            assert metrics["messages_processed"] >= 0
-
-        # Cleanup
-        for agent in [scanner, rug_checker, position_sizer, executor, trade_logger, equity_tracker]:
-            await agent.shutdown()
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])

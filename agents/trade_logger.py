@@ -1,19 +1,26 @@
 """
 Trade Logger Agent - Records every trade and its reasoning.
 """
-import asyncio
+import inspect
 import json
 import time
 from datetime import datetime
-from typing import Dict, Any, Optional, List
-import logging
 from pathlib import Path
+from typing import Any
 
 from agents.base import BaseAgent
+from shared.config import DEFAULT_CONFIG, TradeLoggerConfig
 from shared.models import (
-    ScanSignal, RugCheckResult, PositionSize, TradeOrder, TradeRecord, TradeStatus, SignalType, AgentMessage
+    AgentMessage,
+    PositionSize,
+    RugCheckResult,
+    ScanSignal,
+    SignalType,
+    TradeOrder,
+    TradeRecord,
+    TradeStatus,
+    utcnow,
 )
-from shared.config import TradeLoggerConfig, DEFAULT_CONFIG
 
 
 class TradeLoggerAgent(BaseAgent):
@@ -25,11 +32,11 @@ class TradeLoggerAgent(BaseAgent):
     def __init__(
         self,
         message_bus,
-        config: Optional[TradeLoggerConfig] = None,
+        config: TradeLoggerConfig | None = None,
     ):
         super().__init__("trade_logger", message_bus, config or DEFAULT_CONFIG.trade_logger)
-        self._trades: List[TradeRecord] = []
-        self._open_positions: Dict[str, TradeRecord] = {}  # pair -> TradeRecord
+        self._trades: list[TradeRecord] = []
+        self._open_positions: dict[str, TradeRecord] = {}  # pair -> TradeRecord
         self._log_file_path = Path(self.config.log_file_path)
         self._log_file_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -37,9 +44,6 @@ class TradeLoggerAgent(BaseAgent):
         """Initialize trade logger."""
         self.logger.info("Trade Logger agent initialized")
         self.logger.info(f"Logging to: {self._log_file_path}")
-
-        # Load existing trades if file exists
-        await self._load_trades()
 
     async def process_message(self, message: AgentMessage) -> None:
         """Process incoming messages."""
@@ -49,7 +53,7 @@ class TradeLoggerAgent(BaseAgent):
             # First check for registered handlers (base class mechanism)
             if message.message_type in self._handlers:
                 handler = self._handlers[message.message_type]
-                if asyncio.iscoroutinefunction(handler):
+                if inspect.iscoroutinefunction(handler):
                     await handler(message)
                 else:
                     handler(message)
@@ -99,7 +103,7 @@ class TradeLoggerAgent(BaseAgent):
                 size_usd=order.size_usd,
                 size_tokens=order.size_tokens,
                 fees_usd=order.fees_usd,
-                entry_time=order.executed_at or datetime.utcnow(),
+                entry_time=order.executed_at or utcnow(),
                 scanner_signal=signal,
                 rug_check=rug_check,
                 position_size=position_size,
@@ -114,10 +118,10 @@ class TradeLoggerAgent(BaseAgent):
             open_trade = self._open_positions.get(pair_key)
             if open_trade:
                 # Close the position
-                hold_time = (order.executed_at or datetime.utcnow()) - open_trade.entry_time
+                hold_time = (order.executed_at or utcnow()) - open_trade.entry_time
 
                 open_trade.exit_price = order.executed_price or order.price
-                open_trade.exit_time = order.executed_at or datetime.utcnow()
+                open_trade.exit_time = order.executed_at or utcnow()
                 open_trade.hold_time_seconds = hold_time.total_seconds()
                 open_trade.fees_usd += order.fees_usd
 
@@ -130,6 +134,8 @@ class TradeLoggerAgent(BaseAgent):
                 open_trade.pnl_usd = pnl_usd - open_trade.fees_usd
                 open_trade.pnl_pct = (open_trade.pnl_usd / open_trade.size_usd) * 100 if open_trade.size_usd > 0 else 0
 
+                open_trade.reasoning += f" | Exit: {order.metadata.get('exit_reason', 'signal')}"
+
                 # Move to completed trades
                 self._trades.append(open_trade)
                 del self._open_positions[pair_key]
@@ -141,22 +147,8 @@ class TradeLoggerAgent(BaseAgent):
                     f"after {trade.hold_time_seconds/60:.1f}min"
                 )
             else:
-                # No matching open position - could be a short or error
-                trade = TradeRecord(
-                    order_id=order.id,
-                    pair=order.pair,
-                    side=order.side,
-                    entry_price=order.executed_price or order.price,
-                    exit_price=order.executed_price or order.price,
-                    size_usd=order.size_usd,
-                    size_tokens=order.size_tokens,
-                    fees_usd=order.fees_usd,
-                    entry_time=order.executed_at or datetime.utcnow(),
-                    exit_time=order.executed_at or datetime.utcnow(),
-                    reasoning="Exit without matching entry",
-                    status=TradeStatus.EXECUTED,
-                )
-                self._trades.append(trade)
+                self.logger.warning(f"Ignoring sell of {pair_key}: no open position")
+                return
 
         # Persist to file
         await self._persist_trade(trade)
@@ -171,9 +163,9 @@ class TradeLoggerAgent(BaseAgent):
 
     def _generate_reasoning(
         self,
-        signal: Optional[ScanSignal],
-        rug_check: Optional[RugCheckResult],
-        position_size: Optional[PositionSize],
+        signal: ScanSignal | None,
+        rug_check: RugCheckResult | None,
+        position_size: PositionSize | None,
     ) -> str:
         """Generate human-readable reasoning for the trade."""
         parts = []
@@ -218,7 +210,7 @@ class TradeLoggerAgent(BaseAgent):
                     # Handle nested objects
                     trade_dict[key] = self._serialize_obj(value)
 
-            with open(self._log_file_path, "a") as f:
+            with open(self._log_file_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(trade_dict) + "\n")
 
         except Exception as e:
@@ -239,24 +231,6 @@ class TradeLoggerAgent(BaseAgent):
         if hasattr(obj, '__dict__'):
             return {k: self._serialize_obj(v) for k, v in obj.__dict__.items()}
         return str(obj)
-
-    async def _load_trades(self) -> None:
-        """Load trades from log file."""
-        if not self._log_file_path.exists():
-            return
-
-        try:
-            with open(self._log_file_path, "r") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    # We store simplified version, full reconstruction would need more work
-                    # For now, just count
-                    pass
-            self.logger.info(f"Loaded trade history from {self._log_file_path}")
-        except Exception as e:
-            self.logger.error(f"Error loading trades: {e}")
 
     async def _handle_get_trades(self, message: AgentMessage) -> None:
         """Handle request for trade history."""
@@ -292,7 +266,7 @@ class TradeLoggerAgent(BaseAgent):
             correlation_id=message.correlation_id,
         )
 
-    def _trade_to_dict(self, trade: TradeRecord) -> Dict[str, Any]:
+    def _trade_to_dict(self, trade: TradeRecord) -> dict[str, Any]:
         """Convert trade to dictionary for serialization."""
         d = trade.__dict__.copy()
         for key, value in d.items():
@@ -302,7 +276,7 @@ class TradeLoggerAgent(BaseAgent):
                 d[key] = self._serialize_obj(value)
         return d
 
-    def _calculate_stats(self) -> Dict[str, Any]:
+    def _calculate_stats(self) -> dict[str, Any]:
         """Calculate trade statistics."""
         completed = [t for t in self._trades if t.exit_time is not None]
 

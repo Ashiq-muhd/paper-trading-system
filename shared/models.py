@@ -1,16 +1,20 @@
 """
 Shared data models for the 6-agent paper trading system.
 """
-from dataclasses import dataclass, field
-from datetime import datetime
-from enum import Enum
-from typing import Optional, Dict, Any, List
 import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+
+def utcnow() -> datetime:
+    """Current time as a timezone-aware UTC datetime."""
+    return datetime.now(timezone.utc)
 
 
 class TokenPair(str):
     """Trading pair identifier, e.g., 'SOL/USDC'"""
-    pass
 
 
 class SignalType(str, Enum):
@@ -43,9 +47,9 @@ class TokenInfo:
     volume_24h: float
     price_change_24h: float
     liquidity: float
-    market_cap: Optional[float] = None
-    created_at: datetime = field(default_factory=datetime.utcnow)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    market_cap: float | None = None
+    created_at: datetime = field(default_factory=utcnow)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -57,8 +61,8 @@ class ScanSignal:
     volume_spike_ratio: float
     price_momentum: float
     id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
-    timestamp: datetime = field(default_factory=datetime.utcnow)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    timestamp: datetime = field(default_factory=utcnow)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -67,10 +71,10 @@ class RugCheckResult:
     pair: TokenPair
     is_safe: bool
     risk_level: RiskLevel
-    checks: Dict[str, bool]  # e.g., {'honeypot': False, 'mintable': True, ...}
+    checks: dict[str, bool]  # check name -> True if the token PASSED that check
     risk_score: float  # 0.0 - 1.0 (higher = riskier)
-    timestamp: datetime = field(default_factory=datetime.utcnow)
-    details: Dict[str, Any] = field(default_factory=dict)
+    timestamp: datetime = field(default_factory=utcnow)
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -80,10 +84,9 @@ class PositionSize:
     recommended_size_usd: float
     recommended_size_tokens: float
     max_position_pct: float  # % of equity
-    risk_per_trade_pct: float
     kelly_fraction: float
     confidence_adjusted_size: float
-    timestamp: datetime = field(default_factory=datetime.utcnow)
+    timestamp: datetime = field(default_factory=utcnow)
 
 
 @dataclass
@@ -97,11 +100,11 @@ class TradeOrder:
     id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
     slippage_tolerance: float = 0.01  # 1%
     status: TradeStatus = TradeStatus.PENDING
-    created_at: datetime = field(default_factory=datetime.utcnow)
-    executed_at: Optional[datetime] = None
-    executed_price: Optional[float] = None
+    created_at: datetime = field(default_factory=utcnow)
+    executed_at: datetime | None = None
+    executed_price: float | None = None
     fees_usd: float = 0.0
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -112,18 +115,18 @@ class TradeRecord:
     side: SignalType
     entry_price: float
     id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
-    exit_price: Optional[float] = None
+    exit_price: float | None = None
     size_usd: float = 0.0
     size_tokens: float = 0.0
     pnl_usd: float = 0.0
     pnl_pct: float = 0.0
     fees_usd: float = 0.0
     hold_time_seconds: float = 0.0
-    entry_time: datetime = field(default_factory=datetime.utcnow)
-    exit_time: Optional[datetime] = None
-    scanner_signal: Optional[ScanSignal] = None
-    rug_check: Optional[RugCheckResult] = None
-    position_size: Optional[PositionSize] = None
+    entry_time: datetime = field(default_factory=utcnow)
+    exit_time: datetime | None = None
+    scanner_signal: ScanSignal | None = None
+    rug_check: RugCheckResult | None = None
+    position_size: PositionSize | None = None
     reasoning: str = ""
     status: TradeStatus = TradeStatus.EXECUTED
 
@@ -131,7 +134,7 @@ class TradeRecord:
 @dataclass
 class EquitySnapshot:
     """Equity tracker snapshot."""
-    timestamp: datetime = field(default_factory=datetime.utcnow)
+    timestamp: datetime = field(default_factory=utcnow)
     total_equity_usd: float = 0.0
     cash_usd: float = 0.0
     positions_value_usd: float = 0.0
@@ -141,7 +144,8 @@ class EquitySnapshot:
     winning_trades: int = 0
     losing_trades: int = 0
     win_rate: float = 0.0
-    max_drawdown_pct: float = 0.0
+    drawdown_pct: float = 0.0  # current distance below the equity peak
+    max_drawdown_pct: float = 0.0  # worst drawdown seen so far
     sharpe_ratio: float = 0.0
 
 
@@ -151,7 +155,7 @@ class AgentMessage:
     from_agent: str
     to_agent: str
     message_type: str
-    payload: Dict[str, Any]
+    payload: dict[str, Any]
     id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
-    timestamp: datetime = field(default_factory=datetime.utcnow)
-    correlation_id: Optional[str] = None
+    timestamp: datetime = field(default_factory=utcnow)
+    correlation_id: str | None = None

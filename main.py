@@ -5,25 +5,21 @@ Orchestrates all agents and provides CLI/dashboard interface.
 import asyncio
 import logging
 import signal
-import sys
-from typing import Optional
-from contextlib import asynccontextmanager
 
 from agents import (
-    MessageBus,
-    ScannerAgent,
-    RugCheckerAgent,
-    PositionSizerAgent,
-    ExecutorAgent,
-    TradeLoggerAgent,
     EquityTrackerAgent,
+    ExecutorAgent,
+    MessageBus,
+    PositionSizerAgent,
+    RugCheckerAgent,
+    ScannerAgent,
+    TradeLoggerAgent,
 )
-from agents.scanner import MockDataProvider
-from agents.rug_checker import MockRugChecker
+from agents.equity_tracker import profit_factor
 from agents.executor import MockExecutor
+from agents.rug_checker import MockRugChecker
+from agents.scanner import MockDataProvider
 from shared.config import DEFAULT_CONFIG, SystemConfig
-from shared.models import EquitySnapshot
-
 
 # Configure logging
 logging.basicConfig(
@@ -40,24 +36,24 @@ class TradingSystem:
     Initializes and coordinates all 6 agents.
     """
 
-    def __init__(self, config: Optional[SystemConfig] = None):
+    def __init__(self, config: SystemConfig | None = None):
         self.config = config or DEFAULT_CONFIG
         self.message_bus = MessageBus()
         self._running = False
         self._shutdown_event = asyncio.Event()
 
         # Agents
-        self.scanner: Optional[ScannerAgent] = None
-        self.rug_checker: Optional[RugCheckerAgent] = None
-        self.position_sizer: Optional[PositionSizerAgent] = None
-        self.executor: Optional[ExecutorAgent] = None
-        self.trade_logger: Optional[TradeLoggerAgent] = None
-        self.equity_tracker: Optional[EquityTrackerAgent] = None
+        self.scanner: ScannerAgent | None = None
+        self.rug_checker: RugCheckerAgent | None = None
+        self.position_sizer: PositionSizerAgent | None = None
+        self.executor: ExecutorAgent | None = None
+        self.trade_logger: TradeLoggerAgent | None = None
+        self.equity_tracker: EquityTrackerAgent | None = None
 
         # Mock providers
         self.data_provider = MockDataProvider(self.config.scanner)
         self.rug_checker_mock = MockRugChecker(self.config.rug_checker)
-        self.executor_mock = MockExecutor(self.config.executor)
+        self.executor_mock = MockExecutor(self.config.executor, self.data_provider.get_price)
 
     async def initialize(self) -> None:
         """Initialize all agents."""
@@ -101,7 +97,11 @@ class TradingSystem:
             self.message_bus,
             self.config.equity_tracker,
             price_provider=self._get_price,
+            max_positions=self.config.max_concurrent_positions,
+            stop_loss_pct=self.config.stop_loss_pct,
+            take_profit_pct=self.config.take_profit_pct,
         )
+        self.executor.portfolio = self.equity_tracker
 
         # Initialize all agents
         await self.scanner.initialize()
@@ -199,7 +199,13 @@ class TradingSystem:
         # For now, return latest snapshot
         if self.equity_tracker._equity_history:
             latest = self.equity_tracker._equity_history[-1]
+            completed = [t for t in self.equity_tracker._trade_history if t.exit_time]
             return {
+                "initial_equity_usd": self.config.equity_tracker.initial_equity_usd,
+                "profit_factor": profit_factor(completed),
+                "avg_hold_time_seconds": (
+                    sum(t.hold_time_seconds for t in completed) / len(completed) if completed else 0
+                ),
                 "total_equity_usd": latest.total_equity_usd,
                 "cash_usd": latest.cash_usd,
                 "positions_value_usd": latest.positions_value_usd,

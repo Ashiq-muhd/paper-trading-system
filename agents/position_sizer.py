@@ -1,16 +1,17 @@
 """
 Position Sizer Agent - Calculates position sizes based on equity and risk.
 """
+import inspect
 import time
-import math
-from typing import Dict, Any, Optional
-import logging
 
 from agents.base import BaseAgent
+from shared.config import DEFAULT_CONFIG, PositionSizerConfig
 from shared.models import (
-    ScanSignal, RugCheckResult, PositionSize, TokenPair, AgentMessage
+    AgentMessage,
+    PositionSize,
+    RugCheckResult,
+    ScanSignal,
 )
-from shared.config import PositionSizerConfig, DEFAULT_CONFIG
 
 
 class PositionSizerAgent(BaseAgent):
@@ -22,8 +23,8 @@ class PositionSizerAgent(BaseAgent):
     def __init__(
         self,
         message_bus,
-        config: Optional[PositionSizerConfig] = None,
-        equity_provider: Optional[callable] = None,
+        config: PositionSizerConfig | None = None,
+        equity_provider: callable | None = None,
     ):
         super().__init__("position_sizer", message_bus, config or DEFAULT_CONFIG.position_sizer)
         self.equity_provider = equity_provider  # Callable that returns current equity
@@ -33,7 +34,6 @@ class PositionSizerAgent(BaseAgent):
         """Initialize position sizer."""
         self.logger.info("Position Sizer agent initialized")
         self.logger.info(f"Max position: {self.config.max_position_pct_of_equity*100:.1f}% of equity")
-        self.logger.info(f"Risk per trade: {self.config.risk_per_trade_pct*100:.1f}%")
 
     async def process_message(self, message: AgentMessage) -> None:
         """Process incoming messages."""
@@ -43,7 +43,7 @@ class PositionSizerAgent(BaseAgent):
             # First check for registered handlers (base class mechanism)
             if message.message_type in self._handlers:
                 handler = self._handlers[message.message_type]
-                if asyncio.iscoroutinefunction(handler):
+                if inspect.iscoroutinefunction(handler):
                     await handler(message)
                 else:
                     handler(message)
@@ -151,7 +151,6 @@ class PositionSizerAgent(BaseAgent):
             recommended_size_usd=recommended_size_usd,
             recommended_size_tokens=recommended_size_tokens,
             max_position_pct=max_position_pct,
-            risk_per_trade_pct=self.config.risk_per_trade_pct,
             kelly_fraction=kelly_fraction,
             confidence_adjusted_size=confidence_adjusted,
         )

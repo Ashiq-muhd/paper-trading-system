@@ -2,17 +2,28 @@
 Equity Tracker Agent - Updates balance after every closed trade.
 """
 import asyncio
-import time
-from datetime import datetime, timedelta
-from typing import Dict, Any, Optional, List
-import logging
+import inspect
 import statistics
+import time
+from typing import Any
 
 from agents.base import BaseAgent
+from shared.config import DEFAULT_CONFIG, EquityTrackerConfig
 from shared.models import (
-    TradeOrder, TradeRecord, EquitySnapshot, TradeStatus, AgentMessage
+    AgentMessage,
+    EquitySnapshot,
+    TradeOrder,
+    TradeRecord,
+    TradeStatus,
+    utcnow,
 )
-from shared.config import EquityTrackerConfig, DEFAULT_CONFIG
+
+
+def profit_factor(completed: list[TradeRecord]) -> float | None:
+    """Gross profit divided by gross loss, or None when there are no losses yet."""
+    gross_profit = sum(t.pnl_usd for t in completed if t.pnl_usd > 0)
+    gross_loss = -sum(t.pnl_usd for t in completed if t.pnl_usd < 0)
+    return gross_profit / gross_loss if gross_loss else None
 
 
 class EquityTrackerAgent(BaseAgent):
@@ -24,20 +35,56 @@ class EquityTrackerAgent(BaseAgent):
     def __init__(
         self,
         message_bus,
-        config: Optional[EquityTrackerConfig] = None,
-        price_provider: Optional[callable] = None,
+        config: EquityTrackerConfig | None = None,
+        price_provider: callable | None = None,
+        max_positions: int = DEFAULT_CONFIG.max_concurrent_positions,
+        stop_loss_pct: float = DEFAULT_CONFIG.stop_loss_pct,
+        take_profit_pct: float = DEFAULT_CONFIG.take_profit_pct,
     ):
         super().__init__("equity_tracker", message_bus, config or DEFAULT_CONFIG.equity_tracker)
-        self.price_provider = price_provider  # Callable(pair) -> current_price
+        self.price_provider = price_provider  # async callable(pair) -> current_price
+        self.max_positions = max_positions
+        self.stop_loss_pct = stop_loss_pct
+        self.take_profit_pct = take_profit_pct
 
         # State
         self._initial_equity = self.config.initial_equity_usd
         self._cash_usd = self._initial_equity
-        self._positions: Dict[str, Dict[str, Any]] = {}  # pair -> {size_tokens, entry_price, side, size_usd}
-        self._equity_history: List[EquitySnapshot] = []
-        self._trade_history: List[TradeRecord] = []
-        self._update_task: Optional[asyncio.Task] = None
+        self._positions: dict[str, dict[str, Any]] = {}  # pair -> {size_tokens, entry_price, side, size_usd}
+        self._equity_history: list[EquitySnapshot] = []
+        self._trade_history: list[TradeRecord] = []
+        self._update_task: asyncio.Task | None = None
         self._peak_equity = self._initial_equity
+        self._max_drawdown_pct = 0.0
+
+    def get_position(self, pair: str) -> dict[str, Any] | None:
+        """Return the open position for a pair, if any."""
+        return self._positions.get(pair)
+
+    def entry_blocker(self, pair: str, cost_usd: float) -> str | None:
+        """Return why a new position cannot be opened, or None if it can."""
+        if pair in self._positions:
+            return "position already open"
+        if len(self._positions) >= self.max_positions:
+            return f"max {self.max_positions} positions open"
+        if cost_usd > self._cash_usd:
+            return "insufficient cash"
+        return None
+
+    async def check_exits(self) -> None:
+        """Ask the executor to close positions that hit stop-loss or take-profit."""
+        for pair, pos in list(self._positions.items()):
+            price = await self._get_current_price(pair)
+            if not price:
+                continue
+            change = price / pos["entry_price"] - 1
+            if change <= -self.stop_loss_pct:
+                reason = "stop loss"
+            elif change >= self.take_profit_pct:
+                reason = "take profit"
+            else:
+                continue
+            await self.send_message("executor", "exit_signal", {"pair": pair, "reason": reason})
 
     async def initialize(self) -> None:
         """Initialize equity tracker."""
@@ -55,7 +102,7 @@ class EquityTrackerAgent(BaseAgent):
             # First check for registered handlers (base class mechanism)
             if message.message_type in self._handlers:
                 handler = self._handlers[message.message_type]
-                if asyncio.iscoroutinefunction(handler):
+                if inspect.iscoroutinefunction(handler):
                     await handler(message)
                 else:
                     handler(message)
@@ -149,7 +196,7 @@ class EquityTrackerAgent(BaseAgent):
         positions_value = 0.0
         unrealized_pnl = 0.0
 
-        for pair, pos in self._positions.items():
+        for pair, pos in list(self._positions.items()):
             current_price = await self._get_current_price(pair)
             if current_price:
                 position_value = pos["size_tokens"] * current_price
@@ -161,11 +208,11 @@ class EquityTrackerAgent(BaseAgent):
         total_equity = self._cash_usd + positions_value
 
         # Update peak equity
-        if total_equity > self._peak_equity:
-            self._peak_equity = total_equity
+        self._peak_equity = max(self._peak_equity, total_equity)
 
         # Calculate drawdown
         drawdown_pct = ((self._peak_equity - total_equity) / self._peak_equity) * 100 if self._peak_equity > 0 else 0
+        self._max_drawdown_pct = max(self._max_drawdown_pct, drawdown_pct)
 
         # Calculate realized P&L from completed trades
         realized_pnl = sum(t.pnl_usd for t in self._trade_history if t.exit_time is not None)
@@ -179,7 +226,7 @@ class EquityTrackerAgent(BaseAgent):
         sharpe = self._calculate_sharpe()
 
         snapshot = EquitySnapshot(
-            timestamp=datetime.utcnow(),
+            timestamp=utcnow(),
             total_equity_usd=total_equity,
             cash_usd=self._cash_usd,
             positions_value_usd=positions_value,
@@ -189,7 +236,8 @@ class EquityTrackerAgent(BaseAgent):
             winning_trades=len(winning_trades),
             losing_trades=len(completed_trades) - len(winning_trades),
             win_rate=win_rate,
-            max_drawdown_pct=drawdown_pct,
+            drawdown_pct=drawdown_pct,
+            max_drawdown_pct=self._max_drawdown_pct,
             sharpe_ratio=sharpe,
         )
 
@@ -221,13 +269,13 @@ class EquityTrackerAgent(BaseAgent):
         if std_return == 0:
             return 0.0
 
-        # Annualize (assuming snapshots every ~10 seconds)
-        periods_per_year = 365 * 24 * 60 * 6  # 10-second intervals
+        # Annualize. Approximate: trades add snapshots between the regular ones.
+        periods_per_year = 365 * 24 * 3600 / self.config.update_interval_seconds
         sharpe = (mean_return * periods_per_year - self.config.risk_free_rate) / (std_return * (periods_per_year ** 0.5))
 
         return sharpe
 
-    async def _get_current_price(self, pair: str) -> Optional[float]:
+    async def _get_current_price(self, pair: str) -> float | None:
         """Get current price for a pair."""
         if self.price_provider:
             try:
@@ -235,31 +283,13 @@ class EquityTrackerAgent(BaseAgent):
             except Exception as e:
                 self.logger.warning(f"Error getting price for {pair}: {e}")
 
-        # Fallback to mock prices
-        base_prices = {
-            "BONK/USDC": 0.000012,
-            "WIF/USDC": 1.85,
-            "POPCAT/USDC": 0.42,
-            "MEW/USDC": 0.0038,
-            "PONKE/USDC": 0.28,
-            "MICHI/USDC": 0.055,
-            "SAMO/USDC": 0.0042,
-            "MYRO/USDC": 0.089,
-            "BOME/USDC": 0.0067,
-            "SLERF/USDC": 0.12,
-            "HARAMBE/USDC": 0.000034,
-            "CHILLGUY/USDC": 0.00089,
-            "SPX/USDC": 0.45,
-            "GIGA/USDC": 0.023,
-            "MOODENG/USDC": 0.00018,
-        }
-        return base_prices.get(pair)
+        return None
 
     async def _handle_get_equity(self, message: AgentMessage) -> None:
         """Handle request for current equity."""
         # Calculate current positions value
         positions_value = 0.0
-        for pair, pos in self._positions.items():
+        for pair, pos in list(self._positions.items()):
             price = await self._get_current_price(pair)
             if price:
                 positions_value += pos["size_tokens"] * price
@@ -298,7 +328,7 @@ class EquityTrackerAgent(BaseAgent):
                         "positions_value_usd": s.positions_value_usd,
                         "unrealized_pnl_usd": s.unrealized_pnl_usd,
                         "realized_pnl_usd": s.realized_pnl_usd,
-                        "drawdown_pct": s.max_drawdown_pct,
+                        "drawdown_pct": s.drawdown_pct,
                     }
                     for s in history
                 ]
@@ -320,7 +350,6 @@ class EquityTrackerAgent(BaseAgent):
         completed = [t for t in self._trade_history if t.exit_time is not None]
         avg_win = statistics.mean([t.pnl_usd for t in completed if t.pnl_usd > 0]) if any(t.pnl_usd > 0 for t in completed) else 0
         avg_loss = statistics.mean([t.pnl_usd for t in completed if t.pnl_usd <= 0]) if any(t.pnl_usd <= 0 for t in completed) else 0
-        profit_factor = abs(avg_win / avg_loss) if avg_loss != 0 else 0
 
         await self.send_message(
             to_agent=message.from_agent,
@@ -338,7 +367,7 @@ class EquityTrackerAgent(BaseAgent):
                 "losing_trades": latest.losing_trades,
                 "avg_win_usd": avg_win,
                 "avg_loss_usd": avg_loss,
-                "profit_factor": profit_factor,
+                "profit_factor": profit_factor(completed),
                 "realized_pnl_usd": latest.realized_pnl_usd,
                 "unrealized_pnl_usd": latest.unrealized_pnl_usd,
                 "open_positions": len(self._positions),
@@ -353,6 +382,7 @@ class EquityTrackerAgent(BaseAgent):
 
         async def update_loop():
             while self._running:
+                await self.check_exits()
                 await self._record_snapshot()
                 await asyncio.sleep(self.config.update_interval_seconds)
 
@@ -372,4 +402,5 @@ class EquityTrackerAgent(BaseAgent):
     async def shutdown(self) -> None:
         """Shutdown equity tracker."""
         await self.stop_updates()
-        self.logger.info(f"Equity Tracker shutdown. Final equity: ${self._cash_usd:.2f}")
+        self.logger.info(f"Equity Tracker shutdown. Cash: ${self._cash_usd:.2f}, "
+                         f"open positions: {len(self._positions)}")

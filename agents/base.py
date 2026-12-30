@@ -1,15 +1,17 @@
 """
 Base agent class for the 6-agent trading system.
 """
-from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional, Callable
-from dataclasses import dataclass, field
-from datetime import datetime
 import asyncio
+import inspect
 import logging
 import uuid
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Optional
 
-from shared.models import AgentMessage
+from shared.models import AgentMessage, utcnow
 
 
 @dataclass
@@ -18,7 +20,7 @@ class AgentMetrics:
     messages_processed: int = 0
     messages_sent: int = 0
     errors: int = 0
-    last_activity: Optional[datetime] = None
+    last_activity: datetime | None = None
     processing_time_ms: float = 0.0
 
 
@@ -32,7 +34,7 @@ class BaseAgent(ABC):
         self,
         name: str,
         message_bus: Optional["MessageBus"] = None,
-        config: Optional[Any] = None,
+        config: Any | None = None,
     ):
         self.name = name
         self.message_bus = message_bus
@@ -40,8 +42,8 @@ class BaseAgent(ABC):
         self.logger = logging.getLogger(f"agent.{name}")
         self.metrics = AgentMetrics()
         self._running = False
-        self._tasks: List[asyncio.Task] = []
-        self._handlers: Dict[str, Callable] = {}
+        self._tasks: list[asyncio.Task] = []
+        self._handlers: dict[str, Callable] = {}
 
         # Register with message bus
         if self.message_bus:
@@ -50,14 +52,13 @@ class BaseAgent(ABC):
     @abstractmethod
     async def initialize(self) -> None:
         """Initialize agent resources."""
-        pass
 
     @abstractmethod
     async def process_message(self, message: AgentMessage) -> None:
         """Process an incoming message - calls registered handler if exists."""
         if message.message_type in self._handlers:
             handler = self._handlers[message.message_type]
-            if asyncio.iscoroutinefunction(handler):
+            if inspect.iscoroutinefunction(handler):
                 await handler(message)
             else:
                 handler(message)
@@ -65,7 +66,6 @@ class BaseAgent(ABC):
     @abstractmethod
     async def shutdown(self) -> None:
         """Clean up agent resources."""
-        pass
 
     def register_handler(self, message_type: str, handler: Callable) -> None:
         """Register a message handler."""
@@ -75,8 +75,8 @@ class BaseAgent(ABC):
         self,
         to_agent: str,
         message_type: str,
-        payload: Dict[str, Any],
-        correlation_id: Optional[str] = None,
+        payload: dict[str, Any],
+        correlation_id: str | None = None,
     ) -> None:
         """Send a message to another agent via the message bus."""
         if not self.message_bus:
@@ -96,8 +96,8 @@ class BaseAgent(ABC):
     async def broadcast(
         self,
         message_type: str,
-        payload: Dict[str, Any],
-        correlation_id: Optional[str] = None,
+        payload: dict[str, Any],
+        correlation_id: str | None = None,
     ) -> None:
         """Broadcast a message to all agents."""
         if not self.message_bus:
@@ -116,7 +116,7 @@ class BaseAgent(ABC):
     def _record_activity(self, processing_time_ms: float) -> None:
         """Record metrics for a processed message."""
         self.metrics.messages_processed += 1
-        self.metrics.last_activity = datetime.utcnow()
+        self.metrics.last_activity = utcnow()
         self.metrics.processing_time_ms = processing_time_ms
 
     def _record_error(self) -> None:
@@ -142,7 +142,7 @@ class BaseAgent(ABC):
         await self.shutdown()
         self.logger.info(f"Agent {self.name} stopped")
 
-    def get_metrics(self) -> Dict[str, Any]:
+    def get_metrics(self) -> dict[str, Any]:
         """Get agent metrics."""
         return {
             "name": self.name,
@@ -164,9 +164,9 @@ class MessageBus:
     """
 
     def __init__(self):
-        self._agents: Dict[str, BaseAgent] = {}
-        self._subscribers: Dict[str, List[BaseAgent]] = {}
-        self._message_log: List[AgentMessage] = []
+        self._agents: dict[str, BaseAgent] = {}
+        self._subscribers: dict[str, list[BaseAgent]] = {}
+        self._message_log: list[AgentMessage] = []
         self._max_log_size = 1000
 
     def register_agent(self, agent: BaseAgent) -> None:
@@ -219,10 +219,10 @@ class MessageBus:
         if len(self._message_log) > self._max_log_size:
             self._message_log.pop(0)
 
-    def get_recent_messages(self, limit: int = 100) -> List[AgentMessage]:
+    def get_recent_messages(self, limit: int = 100) -> list[AgentMessage]:
         """Get recent messages for debugging."""
         return self._message_log[-limit:]
 
-    def get_agent_names(self) -> List[str]:
+    def get_agent_names(self) -> list[str]:
         """Get list of registered agent names."""
         return list(self._agents.keys())

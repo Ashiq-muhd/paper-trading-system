@@ -46,11 +46,11 @@
                     </div>
                     <div class="text-right hidden sm:block">
                         <p class="text-xs text-gray-500 dark:text-gray-400">Initial Equity</p>
-                        <p class="font-bold font-mono" id="initialEquity">$44.82</p>
+                        <p class="font-bold font-mono" id="initialEquity">--</p>
                     </div>
                     <div class="text-right">
                         <p class="text-xs text-gray-500 dark:text-gray-400">Current Equity</p>
-                        <p class="font-bold font-mono text-xl" id="currentEquity">$44.82</p>
+                        <p class="font-bold font-mono text-xl" id="currentEquity">--</p>
                     </div>
                 </div>
             </div>
@@ -67,7 +67,7 @@
             </div>
             <div class="bg-white dark:bg-gray-800 rounded-xl p-4 border border-gray-200 dark:border-gray-700">
                 <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Cash</p>
-                <p class="font-bold font-mono text-xl" id="cash">$44.82</p>
+                <p class="font-bold font-mono text-xl" id="cash">--</p>
             </div>
             <div class="bg-white dark:bg-gray-800 rounded-xl p-4 border border-gray-200 dark:border-gray-700">
                 <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Positions</p>
@@ -329,7 +329,7 @@
 
         // Format currency
         function fmtCurrency(val) {
-            return '$' + val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            return (val < 0 ? '-$' : '$') + Math.abs(val).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         }
 
         function fmtNumber(val, decimals = 2) {
@@ -345,7 +345,7 @@
 
             // Header
             elements.currentEquity.textContent = fmtCurrency(equity.total_equity_usd || 0);
-            elements.initialEquity.textContent = fmtCurrency(equity.initial_equity_usd || 44.82);
+            elements.initialEquity.textContent = fmtCurrency(equity.initial_equity_usd || 0);
 
             // Metrics
             const returnPct = equity.total_return_pct || 0;
@@ -368,6 +368,8 @@
             elements.winRate.textContent = fmtNumber(equity.win_rate_pct || 0) + '%';
             elements.totalTrades.textContent = equity.total_trades || 0;
             elements.openPositions.textContent = equity.open_positions || 0;
+            elements.profitFactor.textContent = equity.profit_factor == null ? '--' : fmtNumber(equity.profit_factor);
+            elements.avgHoldTime.textContent = fmtNumber((equity.avg_hold_time_seconds || 0) / 60, 1) + 'm';
 
             // Agent pipeline
             renderAgentPipeline(agents);
@@ -539,11 +541,6 @@
             if (msg.type === 'initial_state' || msg.type === 'status_update') {
                 updateUI(msg.data);
 
-                // Update charts if we have history
-                if (msg.data.equity && msg.data.equity.history) {
-                    updateCharts(msg.data.equity.history);
-                }
-
                 // Fetch positions and trades separately
                 fetchPositions();
                 fetchTrades();
@@ -613,6 +610,7 @@
             setInterval(() => {
                 fetchPositions();
                 fetchTrades();
+                updateChartTimeframe();
             }, 5000);
         });
     </script>

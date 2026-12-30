@@ -5,19 +5,17 @@ Provides real-time WebSocket updates and REST API.
 import asyncio
 import json
 import logging
-from datetime import datetime
-from typing import Dict, Any, Optional, Set
+import os
 from contextlib import asynccontextmanager
+from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse, FileResponse
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from agents import MessageBus
-from shared.config import DEFAULT_CONFIG
-
+from agents.equity_tracker import profit_factor
+from shared.models import utcnow
 
 logger = logging.getLogger("dashboard")
 
@@ -26,7 +24,7 @@ class ConnectionManager:
     """Manages WebSocket connections for real-time updates."""
 
     def __init__(self):
-        self.active_connections: Set[WebSocket] = set()
+        self.active_connections: set[WebSocket] = set()
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
@@ -37,7 +35,7 @@ class ConnectionManager:
         self.active_connections.discard(websocket)
         logger.info(f"Client disconnected. Total: {len(self.active_connections)}")
 
-    async def broadcast(self, message: Dict[str, Any]):
+    async def broadcast(self, message: dict[str, Any]):
         """Broadcast message to all connected clients."""
         if not self.active_connections:
             return
@@ -62,7 +60,7 @@ class TradingSystemAPI:
     def __init__(self, trading_system=None):
         self.trading_system = trading_system
         self.manager = ConnectionManager()
-        self._update_task: Optional[asyncio.Task] = None
+        self._update_task: asyncio.Task | None = None
 
     def set_trading_system(self, system):
         self.trading_system = system
@@ -99,7 +97,7 @@ class TradingSystemAPI:
             status = await self.trading_system.get_status()
             await self.manager.broadcast({
                 "type": "status_update",
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": utcnow().isoformat(),
                 "data": status,
             })
         except Exception as e:
@@ -125,17 +123,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS for development
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # Mount static files
-import os
 static_dir = os.path.join(os.path.dirname(__file__), "static")
 if os.path.exists(static_dir):
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
@@ -161,13 +149,13 @@ class TradeResponse(BaseModel):
     pair: str
     side: str
     entry_price: float
-    exit_price: Optional[float]
+    exit_price: float | None
     size_usd: float
     pnl_usd: float
     pnl_pct: float
     hold_time_seconds: float
     entry_time: str
-    exit_time: Optional[str]
+    exit_time: str | None
     reasoning: str
 
 
@@ -185,7 +173,7 @@ class PositionResponse(BaseModel):
 @app.get("/api/health")
 async def health_check():
     """Health check endpoint."""
-    return {"status": "healthy", "timestamp": datetime.utcnow().isoformat()}
+    return {"status": "healthy", "timestamp": utcnow().isoformat()}
 
 
 @app.get("/api/status")
@@ -223,7 +211,7 @@ async def get_equity_history(limit: int = 500):
                 "positions_value_usd": s.positions_value_usd,
                 "unrealized_pnl_usd": s.unrealized_pnl_usd,
                 "realized_pnl_usd": s.realized_pnl_usd,
-                "drawdown_pct": s.max_drawdown_pct,
+                "drawdown_pct": s.drawdown_pct,
             }
             for s in history
         ]
@@ -265,7 +253,7 @@ async def get_positions():
         raise HTTPException(status_code=503, detail="Equity tracker not available")
 
     positions = []
-    for pair, pos in api.trading_system.equity_tracker._positions.items():
+    for pair, pos in api.trading_system.equity_tracker._positions.copy().items():
         current_price = await api.trading_system._get_price(pair)
         if current_price:
             current_value = pos["size_tokens"] * current_price
@@ -301,7 +289,6 @@ async def get_performance():
     import statistics
     avg_win = statistics.mean([t.pnl_usd for t in winning]) if winning else 0
     avg_loss = statistics.mean([t.pnl_usd for t in losing]) if losing else 0
-    profit_factor = abs(avg_win / avg_loss) if avg_loss != 0 else 0
 
     latest = tracker._equity_history[-1] if tracker._equity_history else None
 
@@ -313,7 +300,7 @@ async def get_performance():
         "total_pnl_usd": sum(t.pnl_usd for t in completed),
         "avg_win_usd": avg_win,
         "avg_loss_usd": avg_loss,
-        "profit_factor": profit_factor,
+        "profit_factor": profit_factor(completed),
         "max_drawdown_pct": latest.max_drawdown_pct if latest else 0,
         "sharpe_ratio": latest.sharpe_ratio if latest else 0,
         "realized_pnl_usd": latest.realized_pnl_usd if latest else 0,
@@ -349,7 +336,7 @@ async def websocket_endpoint(websocket: WebSocket):
             status = await api.trading_system.get_status()
             await websocket.send_text(json.dumps({
                 "type": "initial_state",
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": utcnow().isoformat(),
                 "data": status,
             }))
 

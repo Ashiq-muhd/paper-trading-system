@@ -2,17 +2,21 @@
 Scanner Agent - Detects new token pairs and volume spikes.
 """
 import asyncio
+import inspect
 import random
 import time
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any
-import logging
+from datetime import datetime
 
 from agents.base import BaseAgent
+from shared.config import DEFAULT_CONFIG, ScannerConfig
 from shared.models import (
-    TokenInfo, ScanSignal, TokenPair, SignalType, AgentMessage
+    AgentMessage,
+    ScanSignal,
+    SignalType,
+    TokenInfo,
+    TokenPair,
+    utcnow,
 )
-from shared.config import ScannerConfig, DEFAULT_CONFIG
 
 
 class MockDataProvider:
@@ -39,13 +43,24 @@ class MockDataProvider:
 
     def __init__(self, config: ScannerConfig):
         self.config = config
-        self._price_history: Dict[str, List[float]] = {}
-        self._volume_history: Dict[str, List[float]] = {}
-        self._last_update: Dict[str, datetime] = {}
+        self._price_history: dict[str, list[float]] = {}
+        self._volume_history: dict[str, list[float]] = {}
+        self._last_update: dict[str, datetime] = {}
+        self._base_volume: dict[str, float] = {}
 
-    def get_token_pairs(self) -> List[TokenPair]:
+    def get_token_pairs(self) -> list[TokenPair]:
         """Get list of token pairs to scan."""
         return [TokenPair(f"{t['symbol']}/USDC") for t in self.MOCK_TOKENS]
+
+    def get_price(self, pair: str) -> float:
+        """Latest simulated price. Unlike get_token_info, does not advance the simulation."""
+        symbol = pair.split("/")[0]
+        if symbol in self._price_history:
+            return self._price_history[symbol][-1]
+        for token in self.MOCK_TOKENS:
+            if token["symbol"] == symbol:
+                return token["base_price"]
+        raise ValueError(f"Unknown token: {symbol}")
 
     def get_token_info(self, pair: TokenPair) -> TokenInfo:
         """Get current token info with simulated price movement."""
@@ -59,8 +74,9 @@ class MockDataProvider:
         # Simulate price movement (random walk with momentum)
         if symbol not in self._price_history:
             self._price_history[symbol] = [base_price]
-            self._volume_history[symbol] = [random.uniform(50000, 500000)]
-            self._last_update[symbol] = datetime.utcnow()
+            self._base_volume[symbol] = random.uniform(50000, 500000)
+            self._volume_history[symbol] = [self._base_volume[symbol]]
+            self._last_update[symbol] = utcnow()
 
         # Update price with some volatility
         last_price = self._price_history[symbol][-1]
@@ -68,11 +84,11 @@ class MockDataProvider:
         new_price = max(last_price * (1 + change_pct), 0.000001)
 
         # Update volume with occasional spikes
-        last_volume = self._volume_history[symbol][-1]
-        volume_change = random.uniform(0.5, 2.0)
+        # (relative to a fixed base, so volume does not grow without bound)
+        volume_change = random.uniform(0.5, 1.5)
         if random.random() < 0.1:  # 10% chance of volume spike
             volume_change = random.uniform(3.0, 10.0)
-        new_volume = last_volume * volume_change
+        new_volume = self._base_volume[symbol] * volume_change
 
         # Keep history limited
         self._price_history[symbol].append(new_price)
@@ -81,15 +97,11 @@ class MockDataProvider:
             self._price_history[symbol].pop(0)
             self._volume_history[symbol].pop(0)
 
-        self._last_update[symbol] = datetime.utcnow()
+        self._last_update[symbol] = utcnow()
 
         # Calculate 24h change
         price_24h_ago = self._price_history[symbol][0] if len(self._price_history[symbol]) > 1 else new_price
         price_change_24h = (new_price - price_24h_ago) / price_24h_ago * 100
-
-        # Calculate volume spike ratio
-        avg_volume = sum(self._volume_history[symbol][:-1]) / max(len(self._volume_history[symbol]) - 1, 1)
-        volume_spike_ratio = new_volume / max(avg_volume, 1)
 
         return TokenInfo(
             pair=pair,
@@ -132,12 +144,12 @@ class ScannerAgent(BaseAgent):
     def __init__(
         self,
         message_bus,
-        config: Optional[ScannerConfig] = None,
-        data_provider: Optional[MockDataProvider] = None,
+        config: ScannerConfig | None = None,
+        data_provider: MockDataProvider | None = None,
     ):
         super().__init__("scanner", message_bus, config or DEFAULT_CONFIG.scanner)
         self.data_provider = data_provider or MockDataProvider(self.config)
-        self._scan_task: Optional[asyncio.Task] = None
+        self._scan_task: asyncio.Task | None = None
 
     async def initialize(self) -> None:
         """Initialize scanner."""
@@ -152,7 +164,7 @@ class ScannerAgent(BaseAgent):
             # First check for registered handlers (base class mechanism)
             if message.message_type in self._handlers:
                 handler = self._handlers[message.message_type]
-                if asyncio.iscoroutinefunction(handler):
+                if inspect.iscoroutinefunction(handler):
                     await handler(message)
                 else:
                     handler(message)
@@ -161,11 +173,11 @@ class ScannerAgent(BaseAgent):
             if message.message_type == "scan_request":
                 await self._perform_scan()
             elif message.message_type == "get_pairs":
-                await self._send_pairs(message.correlation_id)
+                await self._send_pairs(message.from_agent, message.correlation_id)
             elif message.message_type == "get_token_info":
                 pair = message.payload.get("pair")
                 if pair:
-                    await self._send_token_info(pair, message.correlation_id)
+                    await self._send_token_info(message.from_agent, pair, message.correlation_id)
 
         except Exception as e:
             self.logger.error(f"Error processing message: {e}")
@@ -196,7 +208,7 @@ class ScannerAgent(BaseAgent):
 
         self.logger.debug(f"Scan complete: {len(signals)} signals generated")
 
-    def _analyze_token(self, token_info: TokenInfo) -> Optional[ScanSignal]:
+    def _analyze_token(self, token_info: TokenInfo) -> ScanSignal | None:
         """Analyze a token for trading signals."""
         symbol = token_info.base_token
         volume_spike = token_info.volume_24h / max(
@@ -239,21 +251,21 @@ class ScannerAgent(BaseAgent):
             }
         )
 
-    async def _send_pairs(self, correlation_id: Optional[str]) -> None:
+    async def _send_pairs(self, to_agent: str, correlation_id: str | None) -> None:
         """Send list of monitored pairs."""
         pairs = [str(p) for p in self.data_provider.get_token_pairs()]
         await self.send_message(
-            to_agent=message.from_agent if hasattr(self, 'message') else "requester",
+            to_agent=to_agent,
             message_type="pairs_list",
             payload={"pairs": pairs},
             correlation_id=correlation_id,
         )
 
-    async def _send_token_info(self, pair: TokenPair, correlation_id: Optional[str]) -> None:
+    async def _send_token_info(self, to_agent: str, pair: TokenPair, correlation_id: str | None) -> None:
         """Send token info for a specific pair."""
         token_info = self.data_provider.get_token_info(pair)
         await self.send_message(
-            to_agent="requester",
+            to_agent=to_agent,
             message_type="token_info",
             payload={"token_info": token_info.__dict__},
             correlation_id=correlation_id,

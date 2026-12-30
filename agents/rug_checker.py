@@ -1,17 +1,13 @@
 """
 Rug Checker Agent - Screens suspicious tokens for rug pull risks.
 """
-import asyncio
+import inspect
 import random
 import time
-from typing import Dict, Any, Optional
-import logging
 
 from agents.base import BaseAgent
-from shared.models import (
-    ScanSignal, RugCheckResult, TokenPair, RiskLevel, AgentMessage
-)
-from shared.config import RugCheckerConfig, DEFAULT_CONFIG
+from shared.config import DEFAULT_CONFIG, RugCheckerConfig
+from shared.models import AgentMessage, RiskLevel, RugCheckResult, ScanSignal, TokenPair
 
 
 class MockRugChecker:
@@ -25,7 +21,7 @@ class MockRugChecker:
 
     def __init__(self, config: RugCheckerConfig):
         self.config = config
-        self._check_cache: Dict[str, RugCheckResult] = {}
+        self._check_cache: dict[str, RugCheckResult] = {}
 
     async def check_token(self, pair: TokenPair) -> RugCheckResult:
         """Perform rug check on a token pair."""
@@ -39,8 +35,8 @@ class MockRugChecker:
         if symbol in self.SAFE_TOKENS:
             checks = {
                 "honeypot": True,
-                "mintable": False,
-                "freezable": False,
+                "mintable": True,
+                "freezable": True,
                 "liquidity_locked": True,
                 "ownership_renounced": True,
             }
@@ -50,8 +46,8 @@ class MockRugChecker:
             # Risky tokens fail multiple checks deterministically
             checks = {
                 "honeypot": True,  # Not a honeypot
-                "mintable": True,  # Mintable supply
-                "freezable": True,  # Freezable accounts
+                "mintable": False,  # Mintable supply
+                "freezable": False,  # Freezable accounts
                 "liquidity_locked": False,  # Unlocked liquidity
                 "ownership_renounced": False,  # Ownership not renounced
             }
@@ -144,8 +140,8 @@ class RugCheckerAgent(BaseAgent):
     def __init__(
         self,
         message_bus,
-        config: Optional[RugCheckerConfig] = None,
-        rug_checker: Optional[MockRugChecker] = None,
+        config: RugCheckerConfig | None = None,
+        rug_checker: MockRugChecker | None = None,
     ):
         super().__init__("rug_checker", message_bus, config or DEFAULT_CONFIG.rug_checker)
         self.rug_checker = rug_checker or MockRugChecker(self.config)
@@ -163,7 +159,7 @@ class RugCheckerAgent(BaseAgent):
             # First check for registered handlers (base class mechanism)
             if message.message_type in self._handlers:
                 handler = self._handlers[message.message_type]
-                if asyncio.iscoroutinefunction(handler):
+                if inspect.iscoroutinefunction(handler):
                     await handler(message)
                 else:
                     handler(message)
